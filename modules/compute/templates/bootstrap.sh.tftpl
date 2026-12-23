@@ -1,0 +1,222 @@
+#!/bin/bash
+set -euo pipefail
+exec > >(tee -a /var/log/golden-bootstrap.log) 2>&1
+
+ROLE="${role}"
+REGION="${region}"
+ORG="${github_org}"
+EXPECTED_IP="${public_ip}"
+ENV_DELIVERY="${env_delivery}"
+ENV_PARAM="${env_param_name}"
+PAT_PARAM="${pat_param_name}"
+RUNNER_VERSION="${runner_version}"
+COMPOSE_VERSION="${compose_version}"
+BUILDX_VERSION="${buildx_version}"
+CONTAINER_LOGS="${container_logs}"
+LOG_GROUP="${container_log_group}"
+
+APP_USER="ec2-user"
+APP_HOME="/home/ec2-user"
+
+log() { echo "[golden-bootstrap $(date -Is)] $*"; }
+
+retry() {
+  local n=0
+  until "$@"; do
+    n=$((n + 1))
+    if [ "$n" -ge 20 ]; then
+      log "Failed after 20 attempts: $*"
+      return 1
+    fi
+    sleep 15
+  done
+}
+
+imds() {
+  local token
+  token=$(curl -sS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+  curl -sS -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1" || true
+}
+
+as_app_user() { sudo -u "$APP_USER" -H bash -c "$1"; }
+
+case "$ROLE" in
+  apps)
+    REPOS="ms-goldenoddjobs-solicitudes ms-goldenoddjobs-usuarios ms-goldenoddjobs-bff"
+    REPO_DIR="$APP_HOME/golden-oddjobs"
+    COMPOSE_DIR="$APP_HOME/golden-oddjobs/ms-goldenoddjobs-usuarios/infra"
+    ;;
+  kafka)
+    REPOS="golden-oddjobs-consumers ms-goldenoddjobs-payments"
+    REPO_DIR="$APP_HOME"
+    COMPOSE_DIR="$APP_HOME/golden-oddjobs-consumers/infra"
+    ;;
+  *)
+    log "Unknown role: $ROLE"
+    exit 1
+    ;;
+esac
+
+# There is no internet access until the Elastic IP is associated.
+log "Waiting for Elastic IP $EXPECTED_IP"
+for _ in $(seq 1 60); do
+  [ "$(imds public-ipv4)" = "$EXPECTED_IP" ] && break
+  sleep 5
+done
+retry curl -fsS -o /dev/null https://github.com
+
+log "Installing packages"
+retry dnf install -y docker git jq libicu tar gzip zip
+
+if [ ! -f /swapfile ]; then
+  log "Creating 2 GB of swap"
+  fallocate -l 2G /swapfile
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  echo "/swapfile none swap sw 0 0" >> /etc/fstab
+fi
+
+log "Installing docker compose $COMPOSE_VERSION and buildx $BUILDX_VERSION"
+mkdir -p /usr/local/lib/docker/cli-plugins
+retry curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose \
+  "https://github.com/docker/compose/releases/download/$COMPOSE_VERSION/docker-compose-linux-x86_64"
+retry curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-buildx \
+  "https://github.com/docker/buildx/releases/download/$BUILDX_VERSION/buildx-$BUILDX_VERSION.linux-amd64"
+chmod +x /usr/local/lib/docker/cli-plugins/docker-compose /usr/local/lib/docker/cli-plugins/docker-buildx
+
+# The CI/CD workflows call the v1 binary name.
+cat > /usr/local/bin/docker-compose <<'EOF'
+#!/bin/sh
+exec docker compose "$@"
+EOF
+chmod +x /usr/local/bin/docker-compose
+
+# Falls back to json-file when the instance role cannot write to CloudWatch.
+if [ "$CONTAINER_LOGS" = "true" ] && aws logs create-log-stream --region "$REGION" \
+     --log-group-name "$LOG_GROUP" --log-stream-name "bootstrap-$(date +%s)" 2>/dev/null; then
+  log "Container logs: CloudWatch $LOG_GROUP"
+  mkdir -p /etc/docker
+  jq -n --arg region "$REGION" --arg group "$LOG_GROUP" '{
+    "log-driver": "awslogs",
+    "log-opts": {
+      "awslogs-region": $region,
+      "awslogs-group": $group,
+      "tag": "{{.Name}}/{{.ID}}",
+      "mode": "non-blocking",
+      "max-buffer-size": "4m"
+    }
+  }' > /etc/docker/daemon.json
+else
+  log "Container logs: json-file"
+fi
+
+systemctl enable --now docker
+usermod -aG docker "$APP_USER"
+
+cat > /usr/local/bin/golden-render-env <<EOF
+#!/bin/bash
+set -euo pipefail
+dest="\$1"
+if [ "$ENV_DELIVERY" != "ssm" ]; then
+  [ -s "\$dest" ] && exit 0
+  echo "Missing .env file at \$dest" >&2
+  exit 1
+fi
+for _ in \$(seq 1 60); do
+  if value=\$(aws ssm get-parameter --region "$REGION" --name "$ENV_PARAM" --with-decryption \
+       --query Parameter.Value --output text 2>/dev/null); then
+    umask 077
+    printf '%s\n' "\$value" > "\$dest.tmp"
+    mv "\$dest.tmp" "\$dest"
+    exit 0
+  fi
+  sleep 15
+done
+echo "Could not read $ENV_PARAM from SSM" >&2
+exit 1
+EOF
+chmod 755 /usr/local/bin/golden-render-env
+
+log "Cloning repositories into $REPO_DIR"
+as_app_user "mkdir -p '$REPO_DIR'"
+for repo in $REPOS; do
+  if [ ! -d "$REPO_DIR/$repo/.git" ]; then
+    retry as_app_user "git clone --depth 50 'https://github.com/$ORG/$repo.git' '$REPO_DIR/$repo'"
+  fi
+done
+
+if [ "$ENV_DELIVERY" = "user_data" ]; then
+  umask 077
+  echo "${env_b64}" | base64 -d > "$COMPOSE_DIR/.env"
+  umask 022
+else
+  /usr/local/bin/golden-render-env "$COMPOSE_DIR/.env"
+fi
+chown "$APP_USER:$APP_USER" "$COMPOSE_DIR/.env"
+chmod 600 "$COMPOSE_DIR/.env"
+
+log "Building and starting the stack"
+# Images are built one at a time: parallel Maven builds exhaust the memory of a t2.small.
+if [ "$ROLE" = "apps" ]; then
+  for svc in ms-goldenoddjobs-solicitudes ms-goldenoddjobs-usuarios ms-goldenoddjobs-bff; do
+    retry as_app_user "cd '$COMPOSE_DIR' && docker compose build $svc"
+  done
+else
+  retry as_app_user "cd '$COMPOSE_DIR' && docker compose build"
+fi
+as_app_user "cd '$COMPOSE_DIR' && docker compose up -d"
+
+cat > /etc/systemd/system/golden-stack.service <<EOF
+[Unit]
+Description=Golden-Oddjobs stack ($ROLE)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=$APP_USER
+WorkingDirectory=$COMPOSE_DIR
+ExecStartPre=/usr/local/bin/golden-render-env $COMPOSE_DIR/.env
+ExecStart=/usr/bin/docker compose up -d
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable golden-stack.service
+
+log "Registering runner golden-$ROLE in $ORG"
+if [ "$ENV_DELIVERY" = "user_data" ]; then
+  PAT=$(echo "${pat_b64}" | base64 -d)
+else
+  PAT=$(aws ssm get-parameter --region "$REGION" --name "$PAT_PARAM" --with-decryption \
+    --query Parameter.Value --output text)
+fi
+
+REG_TOKEN=$(curl -fsS -X POST \
+  -H "Authorization: Bearer $PAT" \
+  -H "Accept: application/vnd.github+json" \
+  -H "X-GitHub-Api-Version: 2022-11-28" \
+  "https://api.github.com/orgs/$ORG/actions/runners/registration-token" | jq -r .token)
+unset PAT
+
+RUNNER_DIR="$APP_HOME/actions-runner"
+as_app_user "mkdir -p '$RUNNER_DIR'"
+retry as_app_user "cd '$RUNNER_DIR' && curl -fsSL -o runner.tar.gz \
+  https://github.com/actions/runner/releases/download/v$RUNNER_VERSION/actions-runner-linux-x64-$RUNNER_VERSION.tar.gz \
+  && tar xzf runner.tar.gz && rm runner.tar.gz"
+
+as_app_user "cd '$RUNNER_DIR' && ./config.sh --unattended --replace \
+  --url 'https://github.com/$ORG' --token '$REG_TOKEN' \
+  --name 'golden-$ROLE' --labels '$ROLE' --work _work"
+unset REG_TOKEN
+
+cd "$RUNNER_DIR"
+./svc.sh install "$APP_USER"
+./svc.sh start
+
+log "Done"

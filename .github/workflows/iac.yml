@@ -1,0 +1,94 @@
+name: IaC
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iac-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TOFU_VERSION: "1.13.11"
+  TFLINT_VERSION: "v0.66.0"
+  CHECKOV_VERSION: "3.4.15"
+
+jobs:
+  fmt-validate:
+    name: tofu fmt + validate
+    runs-on: ubuntu-latest
+    env:
+      TF_VAR_state_passphrase: ci-placeholder-not-a-secret
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+          tofu_wrapper: false
+
+      - name: tofu fmt
+        run: tofu fmt -check -recursive -diff
+
+      - name: tofu init
+        working-directory: envs/lab
+        run: tofu init -backend=false -input=false
+
+      - name: tofu validate
+        working-directory: envs/lab
+        run: tofu validate
+
+  tflint:
+    name: tflint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.tflint.d/plugins
+          key: tflint-${{ hashFiles('.tflint.hcl') }}
+
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: tflint --init
+        run: tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: tflint
+        run: tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+
+  checkov:
+    name: checkov
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: checkov
+        run: |
+          pipx run "checkov==${CHECKOV_VERSION}" -d . --config-file .checkov.yaml \
+            --quiet --compact --skip-download
+
+  bootstrap:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: shellcheck
+        run: |
+          python3 - <<'EOF'
+          import re
+          t = open("modules/compute/templates/bootstrap.sh.tftpl").read()
+          out = re.sub(r"\$\{([a-z_0-9]+)\}", "placeholder", t)
+          open("/tmp/bootstrap.sh", "w").write(out)
+          EOF
+          shellcheck -s bash /tmp/bootstrap.sh scripts/*.sh

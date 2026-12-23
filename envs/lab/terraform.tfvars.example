@@ -1,0 +1,21 @@
+admin_cidr   = "203.0.113.10/32"
+ssh_key_name = null
+
+frontend_url = "https://<project>.vercel.app"
+
+supabase_url                = "https://<project-ref>.supabase.co"
+supabase_service_key        = "<service-role-key>"
+supabase_db_session_url     = "jdbc:postgresql://aws-0-us-east-1.pooler.supabase.com:5432/postgres?sslmode=require"
+supabase_db_transaction_url = "jdbc:postgresql://aws-0-us-east-1.pooler.supabase.com:6543/postgres?sslmode=require&prepareThreshold=0"
+supabase_db_user            = "postgres.<project-ref>"
+supabase_db_password        = "<password>"
+
+gmail_user         = "<account>@gmail.com"
+gmail_app_password = "<app-password>"
+
+github_runner_pat = "<fine-grained-pat>"
+
+alarm_email = "<email>"
+
+manage_vercel       = true
+vercel_project_name = "frontend-golden-oddjobs"
