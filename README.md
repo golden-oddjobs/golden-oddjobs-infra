@@ -6,6 +6,21 @@ Infraestructura como código de **Golden-Oddjobs** con [OpenTofu](https://opento
 
 **Stack:** OpenTofu · AWS · Vercel · cloud-init (Bash) · GitHub Actions · tflint · Checkov · ShellCheck
 
+## Resultado
+
+Recrea el entorno completo desde una cuenta de AWS vacía: **119 recursos, 105 de ellos en AWS**, con el backend respondiendo a los 12 minutos de lanzar las instancias y sin configuración manual en AWS.
+
+| Verificación | Resultado |
+|---|---|
+| `tofu apply` después de un Reset de la cuenta | 111 recursos del backend y 8 del frontend, sin errores |
+| `tofu plan` posterior | `No changes. Your infrastructure matches the configuration.` |
+| Flujo completo de la aplicación | Publicar, aceptar, entregar, pagar, auditar e informar |
+| Alarmas de CloudWatch | 13 de 13 en `OK` |
+
+![Auditoría del flujo completo, registrada vía Kafka en DynamoDB](docs/evidencias/app-6-auditoria.png)
+
+Capturas, tiempos y logs en [`docs/evidencias`](docs/evidencias/README.md).
+
 ## Módulos
 
 | Módulo | Recursos |

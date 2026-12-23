@@ -57,3 +57,7 @@ Decisiones derivadas:
 - El bootstrap se ejecuta una sola vez. Cambiarlo exige recrear la EC2.
 - Cada reset genera IDs nuevos de Cognito y del Gateway. El módulo `frontend` actualiza Vercel y redespliega; sin token de Vercel, los valores se obtienen de los outputs.
 - El CI/CD de las Lambdas y OpenTofu despliegan el mismo código. `up.sh` hace `git pull` del repo de Lambdas antes de aplicar, para que OpenTofu nunca vuelva a una versión vieja.
+
+## Verificación
+
+El 23 de diciembre de 2026 se hizo un Reset del lab y se aplicó este repositorio sobre la cuenta vacía. Se crearon los 111 recursos (105 de AWS) sin errores, y un plan posterior no encontró diferencias. El detalle está en [`docs/evidencias`](../evidencias/README.md).
