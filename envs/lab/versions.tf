@@ -8,7 +8,7 @@ terraform {
     }
     vercel = {
       source  = "vercel/vercel"
-      version = "~> 5.0"
+      version = "~> 5.0, != 5.34.0"
     }
     random = {
       source  = "hashicorp/random"

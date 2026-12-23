@@ -1,14 +1,3 @@
-variable "state_passphrase" {
-  description = "Passphrase that encrypts state and plan files."
-  type        = string
-  sensitive   = true
-
-  validation {
-    condition     = length(var.state_passphrase) >= 16
-    error_message = "The passphrase must be at least 16 characters long."
-  }
-}
-
 variable "aws_region" {
   description = "AWS region."
   type        = string
